@@ -235,3 +235,8 @@ archive.zip
 archive/
 inflated/
 report.txt
+
+# local training data and fast-prototyping scratch space
+/test_videos.zip
+/test_videos/
+/.prototype/

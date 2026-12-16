@@ -1,0 +1,28 @@
+# AGENTS.md
+
+## Policy (read first)
+- The README's "coding agents and LLMs policy" applies to agents too: assist with parts of the code, review, and internal analysis, but do not write all submitted code or the full PR description / public comments. Humans must write most of the submission.
+
+## Setup
+- Python 3.11 with `uv`. Install exactly one dependency group: `uv sync --group cpu|cu126|cu128|cu130|mps`; the groups are mutually exclusive (`[tool.uv].conflicts`). CI's GPU runner uses `cu128` (includes NVIDIA DALI); CPU uses `cpu`.
+- `videos/0.mkv` and `models/*.safetensors` are Git LFS files: run `git lfs install && git lfs pull` before evaluation. Also needs system `ffmpeg` and `unzip`.
+- Root `ffmpeg-new` is a checked-in executable used by several `submissions/*/compress.sh` scripts; use it where a script expects it rather than assuming system ffmpeg has the codecs.
+
+## Layout and execution flow
+- Root entrypoints: `evaluate.py` (driver/scoring), `frame_utils.py` (datasets, frame conversion), `modules.py` (PoseNet/SegNet `DistortionNet`, weights loaded from `models/`). There is no test suite or linter/typecheck config; `python frame_utils.py` and `python modules.py` are the smoke checks (`modules.py` tries to open an image viewer).
+- Device paths differ: CUDA decodes ground truth with DALI; CPU/MPS use PyAV via `yuv420_to_rgb()` in `frame_utils.py`. Custom decoders must match that conversion to preserve score comparability.
+- A submission dir is an importable package under `submissions/` (see `baseline_fast`): `compress.sh` builds `archive.zip`, `inflate.sh` receives (archive dir, output dir, video names file) and typically calls `python -m submissions.<dirname>.inflate` from the repo root; keep `submissions/__init__.py` intact.
+- Public test data is one 1-minute video: `videos/0.mkv`, listed in `public_test_video_names.txt`. `download_and_remux.sh` restores it from a 2.4 GB zip and rewrites that names file from `public_test_segments.txt`; don't run it casually. The full training zip is kept at `test_videos.zip` / `test_videos/` (both gitignored).
+- Fast prototyping: `python preview_frames.py --submission-dir submissions/<name> --frames 12` runs the real compress/inflate on a lossless short clip in `.prototype/<name>/` (gitignored); `notebooks/compression_preview.ipynb` shows SegNet masks for original vs inflated frames. Notebook deps come from `uv sync --group cpu --group notebook`.
+
+## Evaluation
+- Run `bash evaluate.sh --submission-dir ./submissions/<name> --device cpu|cuda|mps` (or `uv run --group <group> bash evaluate.sh ...`). Option flags also accept underscores; unknown args fail.
+- `evaluate.sh` unzips `archive.zip` into `archive/`, runs `inflate.sh`, requires `<basename>.raw` for every line in the names file, then calls `evaluate.py` to write `<submission>/report.txt`.
+- Inflated `.raw` files are headerless uint8 RGB `(N, 1164, 874, 3)`; `evaluate.py` hard-asserts 2-frame sequences and matching ground-truth shape. The public video inflates to about 3.7 GB — check disk space.
+- `evaluate.sh` recreates `archive/` but does **not** clear `inflated/`; delete stale `.raw` files when changing `inflate.sh`, or missing output can be masked by old files.
+- Score (`evaluate.py`, lower is better): `100*segnet_dist + sqrt(10*posenet_dist) + 25*rate`; rate uses the size of all files under `videos/` as the denominator, so don't leave extra files there.
+
+## Submission workflow
+- PR needs a downloadable `archive.zip` link plus `inflate.sh`; `archive.zip`, `archive/`, `inflated/`, and `report.txt` are gitignored. Follow `.github/pull_request_template.md` (submission name, report text, GPU requirement for inflation, whether to merge the compression script).
+- Evaluation is via `workflow_dispatch` of `.github/workflows/eval.yml`: 30-minute limit, unique `submission_name` vs `master`; CI picks `cu128`/`cuda` on T4 and `cpu`/`cpu` otherwise. Maintainers trigger it after PRs.
+- The README leaderboard between `<!-- TABLE-START -->` and `<!-- TABLE-END -->` is regenerated nightly from comma.ai/leaderboard; don't hand-edit that block.

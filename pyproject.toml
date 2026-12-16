@@ -25,6 +25,7 @@ cu126 = ["torch", "torchvision", "nvidia-dali-cuda120"]
 cu128 = ["torch", "torchvision", "nvidia-dali-cuda120"]
 cu130 = ["torch", "torchvision", "nvidia-dali-cuda130"]
 mps = ["torch", "torchvision"]
+notebook = ["jupyterlab", "ipykernel", "matplotlib"]
 
 [tool.uv]
 conflicts = [
