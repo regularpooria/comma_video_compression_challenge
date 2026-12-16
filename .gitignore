@@ -240,3 +240,5 @@ report.txt
 /test_videos.zip
 /test_videos/
 /.prototype/
+/data_cache/
+/runs/
