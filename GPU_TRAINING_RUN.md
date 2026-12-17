@@ -75,3 +75,26 @@ longer has a `--public` option, so the public clip cannot be included in trainin
 - Balance: $1.1177712265 → $1.0080946987.
 
 No recharge was ever performed; all pods created in this session are deleted.
+
+## Temporal run `gpu_v2` — 2026-12-17
+
+- **Pod:** `yxz5tdeycjy3dk` (`nncodec-temporal-gpu`), SECURE RTX A4000 16 GB, EUR-IS-1, 60 GB disk, image `runpod/pytorch:2.8.0-py3.11-cuda12.8.1-cudnn-devel-ubuntu22.04`, CUDA floor 12.8, `stopAt` 2026-12-17T06:00:00Z. Terminated after checkpoint download; `get-pod` returned 404.
+- **Price / spend:** $0.25/hr listed; balance went $0.8505349654 → $0.5795109376 (~$0.271 spent).
+- **Code:** commit `130ae29` cloned from `https://github.com/regularpooria/comma_video_compression_challenge`.
+- **Setup:** pip-installed `einops timm safetensors segmentation-models-pytorch av brotli tqdm pillow`; downloaded judge weights from the fork's LFS media URLs and `test_videos.zip` from HuggingFace; extracted to `test_videos/`; built cache with `python -m nncodec.data --workers 16` (64 clips, 76,778 frames, ~43 GB).
+- **Training command (inside `/workspace/repo`):**
+  ```bash
+  OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 python -m nncodec.train --device cuda --name gpu_v2 \
+    --epochs 2 --augment --temporal-frames 8 --temporal-context 2 \
+    --downsample 3 --latent-ch 6 --levels 5 --width 2 --batch 16 --threads 4 \
+    --save-every 100 --log-every 10
+  ```
+- **Training result:** 9,435 steps / 2.00 epochs in ~57 min at ~3.06 it/s; final metrics PSNR 32.48, mean|q| 2.068, 115,666 parameters.
+- **Proxy score (128 public frames, GPU):**
+  ```json
+  {"segnet": 0.010710478178225458, "posenet": 0.8378232549875975, "rate": 0.13314030215454112,
+   "score": 7.294073043056551, "latent_bytes_per_frame": 4101.328125, "weight_bytes_compressed": 77224}
+  ```
+- **Checkpoint copied locally before terminate:** `runs/gpu_v2/ckpt.pt` (462 KB, SHA-256 `5e6f12630a6cf83011e7c836568a74609757d68f719d3b84a347e5a3700b7758`), plus `runs/gpu_v2/config.json`, `train.log`, `proxy_score_128.json`.
+
+The unrelated pre-existing EXITED pod `9vdk1auijaa8mg` was left untouched.

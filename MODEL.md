@@ -60,6 +60,15 @@ that 384x512 judge space, and the decoder's output is bilinearly upsampled to 11
   - base widths are `[96, 96, 96, 64, 32]` for stride 16 (`downsample=4`) and `[96, 96, 64, 32]` for
     stride 8 (`downsample=3`), each multiplied by `width`; final 1x1 conv to 3 channels.
   - Because every stage doubles spatially, the decoder returns to 384x512.
+- **`PredictiveAutoEncoder`** (`temporal_frames > 0`, `downsample`, `latent_ch`, etc.): wraps the same
+  encoder/decoder/quantizer with a `TemporalPredictor` (a small depthwise-separable conv net with a
+  zero-initialised output) that predicts a residual update to the latest reconstructed frame from the
+  last `temporal_context` reconstructed frames. Within a keyframe-aligned segment of
+  `temporal_frames`, frame 0 is a keyframe (`pred = 0`, same as the per-frame AutoEncoder); later
+  frames encode `x_t - pred_t` and decode `clamp(pred_t + r_hat_t, 0, 1)`. Context frames are detached
+  in the graph, so training is stable and segment loops match inference exactly. `make_model(config)`
+  dispatches to `AutoEncoder` or `PredictiveAutoEncoder`; `encode_batch` / `decode_batch` handle one
+  keyframe-aligned chunk for either model.
 - **`Quantizer(latent_ch, levels, step)`**:
   - index space is bounded by `levels * tanh(z)`, so values cannot saturate the integer range;
   - `q = round(u)` in `[-levels, levels]`; the gradient is a straight-through estimator
@@ -76,20 +85,27 @@ that 384x512 judge space, and the decoder's output is bilinearly upsampled to 11
 
 Latents are integers in `[-levels, levels]` and are stored as int8 before brotli compression.
 
-### The trained checkpoints in this repo
+### Trained checkpoints in this workspace (all local; `runs/` is gitignored)
 
-`runs/gpu_v1/ckpt.pt` (pre-trained) and `runs/gpu_v1_ft/ckpt.pt` (judge fine-tuned) use:
+`runs/gpu_v1/ckpt.pt` (pre-trained) and `runs/gpu_v1_ft/ckpt.pt` (legacy judge fine-tuned on the
+public clip under the old `--public` flag; do not reproduce under the current holdout rule) use
+`width=2, latent_ch=6, levels=5, downsample=3 (stride 8)`.
+
+`runs/gpu_v2/ckpt.pt` is the first causal predictive model checkpoint (2 epochs on the 63 public-held-out
+clips, `--augment --temporal-frames 8 --temporal-context 2 --downsample 3 --latent-ch 6 --levels 5 --width 2
+--batch 16`):
 
 ```text
-width=2, latent_ch=6, levels=5, downsample=3 (stride 8), default step=0.1
+parameters: 115,666 (including predictor)
 latent per frame: 6 x 48 x 64 (18,432 integers in [-5, 5])
-parameters: 113,935
+temporal segments: 8 frames (1 keyframe + 7 predicted residuals), context 2 reconstructed frames
+proxy score on 128 public frames: segnet 0.01071, posenet 0.8378, rate 0.1331, score 7.294
 ```
 
-The earlier CPU checkpoints in the task table were smaller (`width=1`, around 31k parameters; e.g.
-`cpu_v5` used stride 8 / 6 channels, `cpu_v4` stride 16 / 2 channels). `--width 2` quadruples the
-channel counts of both encoder and decoder; `--latent-ch 6` and `--downsample 3` trade rate for a
-much larger spatial latent and better judge fidelity.
+The earlier CPU checkpoints (`cpu_v1`..`cpu_v5`, `ft_v3`, etc.) used smaller `width=1` models; see the
+historical run logs under `runs/` when present. `--width 2` quadruples the channel counts of both encoder
+and decoder; `--latent-ch 6` and `--downsample 3` trade rate for a larger spatial latent and better judge
+fidelity.
 
 ## 3. Training data and `nncodec/data.py`
 
@@ -111,10 +127,17 @@ much larger spatial latent and better judge fidelity.
 python -m nncodec.data --workers 6
 python -m nncodec.train --device cuda --name gpu_v2 --epochs 2 --augment \
   --downsample 3 --latent-ch 6 --levels 5 --width 2 --threads 4
+python -m nncodec.train --device cuda --name gpu_v2_temporal --epochs 2 --augment \
+  --temporal-frames 8 --temporal-context 2 \
+  --downsample 3 --latent-ch 6 --levels 5 --width 2 --batch 16 --threads 4
 ```
 
 There is a single training stage on the 63 non-public clips; the public clip is never included in
-training. For each step:
+training. With `--temporal-frames N` (even N), sampling units are keyframe-aligned N-frame segments
+(`start = 0, N, 2N, ...`), frame 0 of each segment is a keyframe, later frames are conditional on the
+last `--temporal-context` reconstructed frames, and augmentation geometry is kept consistent across all
+frames of a segment. The MSE/rate/judge losses are computed on the flattened frames as usual. For each
+step:
 
 1. The `EpochSampler` builds all sampling units — every frame of every non-public clip, or every
    evaluator-aligned pair `(0,1), (2,3), ...` when judge losses are on — shuffles them, and consumes
@@ -178,9 +201,15 @@ score in `submissions/<name>/report.txt`.
    - every float tensor is symmetrically quantized per tensor to int8 (`scale = max|w| / 127`),
    - `quantizer.log_step` stays raw float32,
    - container is brotli-compressed (`quality=11`, `lgwin=24`) into `archive/weights.bin`.
-4. Concatenate all videos' latents, brotli-compress into `archive/latents.bin`.
+4. Concatenate all videos' latents and pack with `codec.pack_latents(latents, temporal=True)`: sparse
+   frame-to-frame delta coding (nonzero-position mask + values) is tried and kept only when smaller
+   than raw brotli; the stream has a small `NNTD` header for the temporal delta variant.
 5. Write `archive/meta.json` with model config, latent spatial size and per-video frame counts.
 6. Zip the three files with `ZIP_STORED` (already compressed) as `archive.zip`.
+
+For temporal models, `compress.py` and `inflate.py` process each video in keyframe-aligned chunks of
+`temporal_frames` frames (last chunk may be shorter); `encode_batch`/`decode_batch` handle both model
+types.
 
 `submissions/regularpooria_ae/inflate.py` (called by `inflate.sh`):
 
@@ -196,7 +225,7 @@ score in `submissions/<name>/report.txt`.
 
 | File | Role |
 | --- | --- |
-| `nncodec/model.py` | `AutoEncoder`, `Encoder`, `Decoder`, `DWSep`, `Quantizer`, `to_full` |
+| `nncodec/model.py` | `AutoEncoder`, `PredictiveAutoEncoder`, `TemporalPredictor`, `Encoder`, `Decoder`, `DWSep`, `Quantizer`, `to_full`, `make_model`, `encode_batch`, `decode_batch` |
 | `nncodec/data.py` | HEVC → 384x512 judge-view cache, `ClipStore`, `as_tensor` |
 | `nncodec/train.py` | epoch sampler over all training frames, augmentation, MSE/rate/judge losses, checkpointing |
 | `nncodec/harness.py` | exact `judge_view` / pair-layout / judge loss helpers |
