@@ -110,6 +110,7 @@ class AutoEncoder(nn.Module):
         self.quantizer = Quantizer(latent_ch, levels, step)
         self.levels = levels
         self.downsample = downsample
+        self.temporal_frames = 0
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns (reconstruction in ~[0,1], integer latent indices)."""
@@ -118,3 +119,120 @@ class AutoEncoder(nn.Module):
 
     def decode_indices(self, q: torch.Tensor) -> torch.Tensor:
         return self.decoder(q * self.quantizer.step)
+
+
+class TemporalPredictor(nn.Module):
+    """Predicts a residual update to the latest reconstructed frame from the last `context` frames.
+
+    The final layer is zero-initialised, so the model starts by predicting "copy the previous
+    frame" and learns motion/corrections from there.
+    """
+
+    def __init__(self, context: int = 2, hidden: int = 16):
+        super().__init__()
+        self.context = context
+        self.inp = nn.Conv2d(3 * context, hidden, 3, padding=1)
+        self.block = DWSep(hidden, hidden)
+        self.out = nn.Conv2d(hidden, 3, 3, padding=1)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, frames: torch.Tensor) -> torch.Tensor:
+        """(B, context, 3, H, W) -> (B, 3, H, W) residual added to the newest frame."""
+        x = F.gelu(self.inp(frames.flatten(1, 2)))
+        return self.out(self.block(x))
+
+
+class PredictiveAutoEncoder(nn.Module):
+    """Causal predictive autoencoder: encode residual of each frame relative to a prediction from
+    the last reconstructed frames. Every segment of `temporal_frames` starts with a keyframe
+    (prediction = 0); both training and inference reset context at segment boundaries."""
+
+    def __init__(self, width: int = 1, latent_ch: int = 2, levels: int = 3, step: float = 0.1,
+                 downsample: int = 4, temporal_frames: int = 8, temporal_context: int = 2):
+        super().__init__()
+        if temporal_frames < 2:
+            raise ValueError("temporal_frames must be >= 2")
+        self.encoder = Encoder(width, latent_ch, downsample)
+        self.decoder = Decoder(width, latent_ch, downsample)
+        self.quantizer = Quantizer(latent_ch, levels, step)
+        self.predictor = TemporalPredictor(temporal_context)
+        self.levels = levels
+        self.downsample = downsample
+        self.temporal_frames = temporal_frames
+        self.temporal_context = temporal_context
+
+    def _context_stack(self, ctx: list[torch.Tensor]) -> torch.Tensor:
+        """Last `context` reconstructions, (B, context, 3, H, W), detached from autograd."""
+        frames = [f.detach() for f in ctx[-self.temporal_context:]]
+        pad = self.temporal_context - len(frames)
+        if pad > 0:
+            frames = [frames[0]] * pad + frames
+        return torch.stack(frames, dim=1)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """(B, T, 3, 384, 512) -> reconstructions (B, T, 3, 384, 512), indices (B, T, C, h, w)."""
+        recs, qs, ctx = [], [], []
+        for t in range(x.shape[1]):
+            x_t = x[:, t]
+            if t == 0:
+                pred = torch.zeros_like(x_t)
+            else:
+                pred = ctx[-1].detach() + self.predictor(self._context_stack(ctx))
+            zq, q = self.quantizer(self.encoder(x_t - pred))
+            rec = (pred + self.decoder(zq)).clamp(0.0, 1.0)
+            recs.append(rec)
+            qs.append(q)
+            ctx.append(rec)
+            if len(ctx) > self.temporal_context:
+                ctx = ctx[-self.temporal_context:]
+        return torch.stack(recs, dim=1), torch.stack(qs, dim=1)
+
+    def decode_sequence(self, q: torch.Tensor) -> torch.Tensor:
+        """Indices (B, T, C, h, w) -> reconstructed (B, T, 3, 384, 512) in [0,1]."""
+        step = self.quantizer.step  # (1, C, 1, 1)
+        recs, ctx = [], []
+        for t in range(q.shape[1]):
+            r_hat = self.decoder(q[:, t] * step)
+            if t == 0:
+                rec = r_hat.clamp(0.0, 1.0)
+            else:
+                pred = ctx[-1].detach() + self.predictor(self._context_stack(ctx))
+                rec = (pred + r_hat).clamp(0.0, 1.0)
+            recs.append(rec)
+            ctx.append(rec)
+            if len(ctx) > self.temporal_context:
+                ctx = ctx[-self.temporal_context:]
+        return torch.stack(recs, dim=1)
+
+
+def make_model(config: dict) -> nn.Module:
+    """Build the model stored in a checkpoint config (temporal keys absent -> per-frame AutoEncoder)."""
+    cfg = dict(config)
+    tf = int(cfg.pop("temporal_frames", 0) or 0)
+    ctx = int(cfg.pop("temporal_context", 2) or 2)
+    if tf > 0:
+        return PredictiveAutoEncoder(**cfg, temporal_frames=tf, temporal_context=ctx)
+    return AutoEncoder(**cfg)
+
+
+def encode_batch(model: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """Encode one batch/chunk of frames (N,3,H,W) in [0,1] -> int8 indices (N,C,h,w).
+
+    For a temporal model the chunk is one keyframe-aligned segment (N <= temporal_frames).
+    """
+    if isinstance(model, PredictiveAutoEncoder):
+        _, q = model(x.unsqueeze(0))
+        return q[0].to(torch.int8)
+    return model.quantizer.indices(model.encoder(x)).to(torch.int8)
+
+
+def decode_batch(model: nn.Module, q: torch.Tensor) -> torch.Tensor:
+    """Decode integer indices (N,C,h,w) -> reconstructed frames (N,3,384,512) in [0,1].
+
+    For a temporal model the chunk is one keyframe-aligned segment (N <= temporal_frames).
+    """
+    qf = q.float()
+    if isinstance(model, PredictiveAutoEncoder):
+        return model.decode_sequence(qf.unsqueeze(0))[0]
+    return model.decoder(qf * model.quantizer.step)

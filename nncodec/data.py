@@ -4,8 +4,8 @@
 
 Both judge models consume a frame only after `F.interpolate(size=(384, 512), bilinear)`
 (see modules.py), so this cache holds the complete judge-relevant content of each frame.
-The public test clip is cached too (needed for fine-tuning and evaluation) but flagged
-so it is never sampled for pre-training.
+The public test clip is cached too (needed for proxy scoring and evaluation) but flagged
+so it is never sampled for training.
 """
 from __future__ import annotations
 

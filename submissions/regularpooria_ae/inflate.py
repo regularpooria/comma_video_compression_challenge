@@ -14,7 +14,7 @@ import numpy as np
 import torch
 
 from nncodec import codec
-from nncodec.model import AutoEncoder, to_full
+from nncodec.model import decode_batch, make_model, to_full
 
 CHUNK = 8
 
@@ -22,8 +22,9 @@ CHUNK = 8
 def main() -> None:
     archive, out_dir, names_file = (Path(a) for a in sys.argv[1:4])
     meta = json.loads((archive / "meta.json").read_text())
-    model = AutoEncoder(**meta["config"]).eval()
+    model = make_model(meta["config"]).eval()
     model.load_state_dict(codec.unpack_state_dict(codec.decompress((archive / "weights.bin").read_bytes())))
+    chunk = getattr(model, "temporal_frames", 0) or CHUNK
     total = sum(meta["videos"].values())
     latents = codec.unpack_latents(
         (archive / "latents.bin").read_bytes(), (total, model.quantizer.log_step.shape[1], *meta["latent_hw"])
@@ -34,9 +35,9 @@ def main() -> None:
         for name in names_file.read_text().split():
             n = meta["videos"][name]
             with open(out_dir / Path(name).with_suffix(".raw"), "wb") as f:
-                for s in range(0, n, CHUNK):
-                    q = torch.from_numpy(latents[offset + s:offset + min(s + CHUNK, n)].astype(np.float32))
-                    frames = to_full(model.decode_indices(q)).round().clamp(0, 255).to(torch.uint8)
+                for s in range(0, n, chunk):
+                    q = torch.from_numpy(latents[offset + s:offset + min(s + chunk, n)].astype(np.float32))
+                    frames = to_full(decode_batch(model, q)).round().clamp(0, 255).to(torch.uint8)
                     f.write(frames.permute(0, 2, 3, 1).numpy().tobytes())
             print(f"inflated {name}: {n} frames")
             offset += n

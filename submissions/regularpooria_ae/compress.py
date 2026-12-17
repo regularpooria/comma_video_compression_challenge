@@ -18,7 +18,7 @@ import torch
 
 from nncodec import codec
 from nncodec.data import judge_view
-from nncodec.model import AutoEncoder, latent_hw
+from nncodec.model import encode_batch, latent_hw, make_model
 from frame_utils import yuv420_to_rgb
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,19 +27,24 @@ CHUNK = 16
 
 
 @torch.inference_mode()
-def encode_video(model: AutoEncoder, path: Path) -> np.ndarray:
+def encode_video(model, path: Path) -> np.ndarray:
     import av
 
     out: list[np.ndarray] = []
     buf: list[torch.Tensor] = []
+    chunk = getattr(model, "temporal_frames", 0) or CHUNK
+
+    def flush() -> None:
+        if buf:
+            out.append(encode_batch(model, torch.stack(buf)).numpy())
+            buf.clear()
+
     with av.open(str(path)) as container:
         for frame in container.decode(container.streams.video[0]):
-            buf.append(judge_view(yuv420_to_rgb(frame)).permute(2, 0, 1).float().div_(255.0)[None])
-            if len(buf) == CHUNK:
-                out.append(model.quantizer.indices(model.encoder(torch.cat(buf))).to(torch.int8).numpy())
-                buf = []
-    if buf:
-        out.append(model.quantizer.indices(model.encoder(torch.cat(buf))).to(torch.int8).numpy())
+            buf.append(judge_view(yuv420_to_rgb(frame)).permute(2, 0, 1).float().div_(255.0))
+            if len(buf) == chunk:
+                flush()
+    flush()
     return np.concatenate(out)
 
 
@@ -52,7 +57,7 @@ def main() -> None:
     a = p.parse_args()
 
     ck = torch.load(a.ckpt, map_location="cpu")
-    model = AutoEncoder(**ck["config"]).eval()
+    model = make_model(ck["config"]).eval()
     model.load_state_dict(codec.unpack_state_dict(codec.pack_state_dict(ck["model"])))  # ship int8 weights
     in_dir, out_dir = Path(a.in_dir), Path(a.out_dir)
     names = [line.strip() for line in Path(a.video_names_file).read_text().splitlines() if line.strip()]
@@ -62,11 +67,12 @@ def main() -> None:
     shutil.rmtree(archive, ignore_errors=True)
     archive.mkdir(parents=True)
     weights = codec.compress(codec.pack_state_dict(model.state_dict()))
-    packed = codec.compress(np.concatenate([latents[n] for n in names]).tobytes())
+    packed = codec.pack_latents(np.concatenate([latents[n] for n in names]), temporal=True)
     (archive / "weights.bin").write_bytes(weights)
     (archive / "latents.bin").write_bytes(packed)
     (archive / "meta.json").write_text(json.dumps({
         "config": ck["config"], "latent_hw": list(latent_hw(ck["config"].get("downsample", 4))),
+        "temporal_delta": True,
         "videos": {n: int(len(latents[n])) for n in names},
     }))
     zip_path = out_dir / "archive.zip"

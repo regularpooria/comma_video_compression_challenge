@@ -16,7 +16,7 @@ import torch
 
 from nncodec import codec, harness
 from nncodec.data import CACHE, ClipStore, as_tensor
-from nncodec.model import AutoEncoder, latent_hw
+from nncodec.model import decode_batch, encode_batch, latent_hw, make_model
 
 ROOT = Path(__file__).resolve().parent.parent
 VIDEO_FRAMES = 1200
@@ -31,7 +31,7 @@ def original_bytes() -> int:
 def run(ckpt: str, frames: int, pairs_per_chunk: int, device: torch.device, threads: int) -> dict:
     torch.set_num_threads(threads)
     ck = torch.load(ckpt, map_location=device)
-    model = AutoEncoder(**ck["config"]).to(device).eval()
+    model = make_model(ck["config"]).to(device).eval()
     model.load_state_dict(ck["model"])
     weights = codec.pack_state_dict(model.state_dict())
     model.load_state_dict(codec.unpack_state_dict(weights))  # score the int8 weights that will actually ship
@@ -41,19 +41,22 @@ def run(ckpt: str, frames: int, pairs_per_chunk: int, device: torch.device, thre
     n_pairs = len(clip) // 2
 
     latents = np.empty((len(clip), model.quantizer.log_step.shape[1], *latent_hw(ck["config"].get("downsample", 4))), dtype=np.int8)
+    temporal = getattr(model, "temporal_frames", 0)
+    chunk = temporal if temporal else 2 * pairs_per_chunk
     seg_sum, pose_sum, t0 = 0.0, 0.0, time.time()
-    for s in range(0, len(clip), 2 * pairs_per_chunk):
-        x = torch.stack([as_tensor(f) for f in clip[s:s + 2 * pairs_per_chunk]]).to(device)
-        q = model.quantizer.indices(model.encoder(x))
-        latents[s:s + len(x)] = q.to(torch.int8).cpu().numpy()
-        full = harness.to_full(model.decode_indices(q))
+    for s in range(0, len(clip), chunk):
+        x = torch.stack([as_tensor(f) for f in clip[s:s + chunk]]).to(device)
+        q = encode_batch(model, x)
+        latents[s:s + len(x)] = q.cpu().numpy()
+        full = harness.to_full(decode_batch(model, q))
         target_pose, target_seg = judges(harness.as_pairs(x) * 255.0)
         pose, seg = judges(harness.as_pairs(full))
         seg_sum += float(judges.segnet.compute_distortion(target_seg, seg).sum())
         pose_sum += float(judges.posenet.compute_distortion(target_pose, pose).sum())
     decode_s = time.time() - t0
 
-    latent_bytes = len(codec.pack_latents(latents)) / len(latents) * VIDEO_FRAMES
+    raw_bytes = len(codec.pack_latents(latents)) / len(latents) * VIDEO_FRAMES
+    latent_bytes = len(codec.pack_latents(latents, temporal=True)) / len(latents) * VIDEO_FRAMES
     weight_bytes = len(codec.compress(weights))
     archive = latent_bytes + weight_bytes
     seg, pose = seg_sum / n_pairs, pose_sum / n_pairs
@@ -61,7 +64,11 @@ def run(ckpt: str, frames: int, pairs_per_chunk: int, device: torch.device, thre
     return {
         "frames": len(clip), "segnet": seg, "posenet": pose, "rate": rate,
         "score": 100 * seg + (10 * pose) ** 0.5 + 25 * rate,
-        "latent_bytes_per_frame": latent_bytes / VIDEO_FRAMES, "latent_bytes_total": latent_bytes,
+        "temporal_frames": temporal,
+        "latent_bytes_per_frame": latent_bytes / VIDEO_FRAMES,
+        "latent_bytes_total": latent_bytes,
+        "latent_bytes_per_frame_raw": raw_bytes / VIDEO_FRAMES,
+        "temporal_delta_saving": 1 - latent_bytes / raw_bytes if raw_bytes else 0.0,
         "weight_bytes_int8": len(weights), "weight_bytes_compressed": weight_bytes,
         "decode_seconds_per_frame": decode_s / len(clip),
     }
